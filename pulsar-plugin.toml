@@ -1,0 +1,16 @@
+# The `pulsar.neural_fog` plugin's descriptor. A project enables or disables it
+# in its Pulsar.toml (`[plugins]`); disabled, its kind is absent.
+id = "pulsar.neural_fog"
+name = "Neural Fog"
+description = "Fog volumes whose multiple scattering comes from a small neural network: their component, rows and renderer feature"
+enabled_by_default = true
+provides = [
+  { id = "pulsar.neural_fog.rows", kind = "buffer", members = ["neural_fog_volumes"] },
+]
+# Optional: without the lights the volumes are lit by nothing and only dim and emit.
+requires = [
+  { id = "pulsar.lights.rows", optional = true },
+  { id = "pulsar.lights.api", optional = true },
+]
+
+root = "neural_fog_plugin"

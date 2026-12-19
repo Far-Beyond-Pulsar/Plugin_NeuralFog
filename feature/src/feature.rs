@@ -1,0 +1,58 @@
+//! Neural fog as a feature: one node at the frame's media slot, after the
+//! froxel fog's composite and before ray fog, present only while the setting
+//! is on.
+
+use helio_feature_api::{pass_node, Feature, FeatureRegistrar};
+use helio_frame_api::history::{self, Need};
+use helio_frame_api::{color, FrameNode, Slot};
+
+use crate::{NeuralFogPass, NeuralFogSettings, NEURAL_FOGGED_HDR};
+
+pub struct NeuralFogFeature;
+
+/// Where in the media slot neural fog sits (froxel fog 10, ray fog 20).
+pub const NEURAL_FOG_ORDER: i32 = 15;
+
+impl Feature for NeuralFogFeature {
+    fn id(&self) -> &'static str {
+        "helio.neural_fog"
+    }
+
+    fn register(&self, registrar: &mut FeatureRegistrar<'_>) {
+        registrar.swappable::<NeuralFogPass>();
+        registrar.consumes(helio_light_api::SCENE_LIGHTS);
+        registrar.consumes(crate::NEURAL_FOG_VOLUME_ROWS);
+        registrar.node(
+            pass_node(
+                "neural_fog",
+                "Fog: Neural Fog",
+                "Passes: Post",
+                "Fog volumes whose multiple scattering comes from a small network.",
+                |build| {
+                    let settings = build
+                        .env
+                        .setting::<NeuralFogSettings>()
+                        .copied()
+                        .unwrap_or_default();
+                    if !settings.enabled {
+                        return Ok(());
+                    }
+                    let has_reprojection = history::request(build, Need::Reprojection)?;
+                    let input = color::current(build.env);
+                    let alias = color::alias(build.env);
+                    let pass = NeuralFogPass::new(
+                        build.env.device,
+                        build.env.scene_format(),
+                        settings,
+                        has_reprojection,
+                    )
+                    .with_color_input(input, alias);
+                    build.graph.add_pass(Box::new(pass));
+                    color::advance_aliasing(build.env, NEURAL_FOGGED_HDR, input);
+                    Ok(())
+                },
+            )
+            .in_slot(Slot::Media, NEURAL_FOG_ORDER),
+        );
+    }
+}

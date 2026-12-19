@@ -1,0 +1,13 @@
+# The neural fog plugin's rows of the SceneDB closure ledger
+# (crates/core/scene_inventory/ledger.toml describes the columns).
+
+[[class]]
+name = "NeuralFogVolumeComponent"
+category = "Rendering"
+world_registered = true
+own_gpu_columns = true
+owner = "neural_fog_component::component"
+disposition = "render. Its derived source row is written on every insert, write, removal and replay; the plugin's row join places it into neural_fog_volumes, which the neural fog pass reads"
+target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"
+test = "plugins/vendor/neural_fog/component/src/lib.rs"
+status = "verified"
