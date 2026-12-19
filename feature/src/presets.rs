@@ -19,10 +19,17 @@ pub enum VolumeKind {
     Smoke,
     Sheets,
     Blobs,
+    // Added for scenes; the network was not trained on these.
+    Cumulus,
+    Stratus,
+    Cirrus,
+    Mist,
+    Column,
+    Ring,
 }
 
 impl VolumeKind {
-    pub const ALL: [VolumeKind; 8] = [
+    pub const ALL: [VolumeKind; 14] = [
         VolumeKind::Plume,
         VolumeKind::Shells,
         VolumeKind::Nebula,
@@ -31,6 +38,12 @@ impl VolumeKind {
         VolumeKind::Smoke,
         VolumeKind::Sheets,
         VolumeKind::Blobs,
+        VolumeKind::Cumulus,
+        VolumeKind::Stratus,
+        VolumeKind::Cirrus,
+        VolumeKind::Mist,
+        VolumeKind::Column,
+        VolumeKind::Ring,
     ];
 }
 
@@ -600,6 +613,92 @@ pub fn density_blobs(p: Vec3, seed: u32) -> f32 {
     d.clamp(0.0, 1.0)
 }
 
+// ── Scene shapes ─────────────────────────────────────────────────────────────
+
+/// A fair-weather cloud: a flat base under a dome of billows, its edges eroded.
+pub fn density_cumulus(p: Vec3, seed: u32) -> f32 {
+    let mut rng = Rng::new(u64::from(seed).wrapping_mul(0x9e6c_63d0_876a_68f5) ^ 0xc0d1);
+    let base = 0.32;
+    let mut body = f32::MAX;
+    for i in 0..11 {
+        // A few large lobes low down, smaller ones piled on top of them.
+        let high = i as f32 / 10.0;
+        let spread = 0.27 * (1.0 - 0.55 * high);
+        let centre = Vec3::new(
+            0.5 + rng.range(-spread, spread),
+            base + 0.04 + 0.30 * high + rng.range(-0.03, 0.03),
+            0.5 + rng.range(-spread, spread) * 0.8,
+        );
+        let radius = rng.range(0.11, 0.17) * (1.0 - 0.35 * high);
+        body = body.min((p - centre).length() - radius);
+    }
+    let billow = fbm_worley(p * 7.0, seed ^ 0x0c1d, 4, 2.1, 0.55);
+    let fine = fbm_perlin(p * 17.0, seed ^ 0x2e3f, 3, 2.1, 0.55);
+    let shape = body - (billow - 0.55) * 0.17 - (fine - 0.5) * 0.05;
+    let floor = smoothstep(base - 0.015, base + 0.05, p.y);
+    ((1.0 - smoothstep(-0.035, 0.012, shape)) * floor * (0.6 + 0.4 * billow)).clamp(0.0, 1.0)
+}
+
+/// Fades a layer out toward the box's sides.
+fn side_fade(p: Vec3) -> f32 {
+    let x = smoothstep(0.0, 0.18, p.x.min(1.0 - p.x));
+    x * smoothstep(0.0, 0.18, p.z.min(1.0 - p.z))
+}
+
+/// A broken overcast layer.
+pub fn density_stratus(p: Vec3, seed: u32) -> f32 {
+    let n = fbm_perlin(p * Vec3::new(4.0, 7.0, 4.0), seed ^ 0x57a7, 5, 2.02, 0.55);
+    let w = fbm_worley(p * 6.0, seed ^ 0x57b8, 3, 2.1, 0.55);
+    let layer = (-((p.y - 0.5 + (n - 0.5) * 0.12) / 0.09).powi(2)).exp();
+    (layer * smoothstep(0.46, 0.72, 0.6 * n + 0.4 * w) * side_fade(p)).clamp(0.0, 1.0)
+}
+
+/// High, thin streaks drawn out along x.
+pub fn density_cirrus(p: Vec3, seed: u32) -> f32 {
+    let warp = fbm_perlin(p * 2.4, seed ^ 0xc122, 3, 2.0, 0.5) - 0.5;
+    let q = Vec3::new(p.x * 2.2, p.y * 9.0, (p.z + warp * 0.35) * 15.0);
+    let streak = fbm_perlin(q, seed ^ 0xc233, 5, 2.05, 0.58);
+    let patch = fbm_perlin(p * 3.0, seed ^ 0xc344, 3, 2.0, 0.5);
+    let layer = (-((p.y - 0.55 - warp * 0.2) / 0.06).powi(2)).exp();
+    let d = layer * smoothstep(0.52, 0.76, streak) * smoothstep(0.42, 0.62, patch);
+    (d * side_fade(p)).clamp(0.0, 1.0)
+}
+
+/// Ground mist: thickest at the bottom, lifting in patches.
+pub fn density_mist(p: Vec3, seed: u32) -> f32 {
+    let n = fbm_perlin(p * Vec3::new(4.5, 8.0, 4.5), seed ^ 0x3157, 5, 2.02, 0.55);
+    let height = 0.08 + 0.42 * smoothstep(0.35, 0.72, n);
+    let d = (1.0 - smoothstep(height * 0.35, height, p.y)) * (0.35 + 0.65 * n);
+    (d * side_fade(p)).clamp(0.0, 1.0)
+}
+
+/// A column of smoke that widens and breaks up as it rises.
+pub fn density_column(p: Vec3, seed: u32) -> f32 {
+    let t = p.y;
+    let sway = Vec3::new(
+        fbm_perlin(Vec3::new(t * 3.0, 0.3, 0.0), seed ^ 0x01, 3, 2.0, 0.5) - 0.5,
+        0.0,
+        fbm_perlin(Vec3::new(t * 3.0, 4.7, 0.0), seed ^ 0x02, 3, 2.0, 0.5) - 0.5,
+    ) * (0.55 * t);
+    let r = Vec3::new(p.x - 0.5 - sway.x, 0.0, p.z - 0.5 - sway.z).length();
+    let width = 0.05 + 0.19 * t;
+    let billow = fbm_worley(p * 8.0, seed ^ 0x03, 4, 2.1, 0.55);
+    let body = 1.0 - smoothstep(width * 0.4, width, r - (billow - 0.55) * 0.16);
+    let ends = smoothstep(0.02, 0.08, t) * (1.0 - smoothstep(0.78, 0.97, t));
+    (body * ends * smoothstep(0.30, 0.75, billow) * (1.0 - 0.45 * t)).clamp(0.0, 1.0)
+}
+
+/// A billowing smoke ring.
+pub fn density_ring(p: Vec3, seed: u32) -> f32 {
+    let c = p - Vec3::splat(0.5);
+    let around = (c.x * c.x + c.z * c.z).sqrt() - 0.28;
+    let tube = (around * around + c.y * c.y).sqrt();
+    let billow = fbm_worley(p * 9.0, seed ^ 0x41, 4, 2.1, 0.55);
+    let fine = fbm_perlin(p * 14.0, seed ^ 0x42, 3, 2.1, 0.55);
+    let d = tube - (billow - 0.55) * 0.14 - (fine - 0.5) * 0.04;
+    ((1.0 - smoothstep(0.055, 0.115, d)) * (0.45 + 0.55 * billow)).clamp(0.0, 1.0)
+}
+
 /// Evaluate the selected procedural density at `p` in [0, 1]^3.
 pub fn density_at(kind: VolumeKind, seed: u32, p: Vec3) -> f32 {
     let d = match kind {
@@ -611,6 +710,12 @@ pub fn density_at(kind: VolumeKind, seed: u32, p: Vec3) -> f32 {
         VolumeKind::Smoke => density_smoke(p, seed),
         VolumeKind::Sheets => density_sheets(p, seed),
         VolumeKind::Blobs => density_blobs(p, seed),
+        VolumeKind::Cumulus => density_cumulus(p, seed),
+        VolumeKind::Stratus => density_stratus(p, seed),
+        VolumeKind::Cirrus => density_cirrus(p, seed),
+        VolumeKind::Mist => density_mist(p, seed),
+        VolumeKind::Column => density_column(p, seed),
+        VolumeKind::Ring => density_ring(p, seed),
     };
     if d.is_finite() {
         d.clamp(0.0, 1.0)

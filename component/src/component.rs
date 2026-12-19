@@ -18,7 +18,7 @@ pub enum DensitySource {
     VolumeFile,
 }
 
-/// The trained density families.
+/// The density families: the first eight are the ones the network was trained on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Reflectable)]
 pub enum DensityPreset {
     Plume,
@@ -30,6 +30,12 @@ pub enum DensityPreset {
     Smoke,
     Sheets,
     Blobs,
+    Cumulus,
+    Stratus,
+    Cirrus,
+    Mist,
+    Column,
+    Ring,
 }
 
 impl DensityPreset {
@@ -43,6 +49,12 @@ impl DensityPreset {
             Self::Smoke => VolumeKind::Smoke,
             Self::Sheets => VolumeKind::Sheets,
             Self::Blobs => VolumeKind::Blobs,
+            Self::Cumulus => VolumeKind::Cumulus,
+            Self::Stratus => VolumeKind::Stratus,
+            Self::Cirrus => VolumeKind::Cirrus,
+            Self::Mist => VolumeKind::Mist,
+            Self::Column => VolumeKind::Column,
+            Self::Ring => VolumeKind::Ring,
         }
     }
 }

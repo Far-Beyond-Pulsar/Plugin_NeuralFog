@@ -11,6 +11,9 @@ marched. No ML runtime, nothing trained or loaded from outside at run time.
 | ![Nebula](docs/images/preview_nebula.png)<br>**Nebula** | ![Blocks](docs/images/preview_blocks.png)<br>**Blocks** |
 | ![Clouds](docs/images/preview_clouds.png)<br>**Clouds** | ![Smoke](docs/images/preview_smoke.png)<br>**Smoke** |
 | ![Sheets](docs/images/preview_sheets.png)<br>**Sheets** | ![Blobs](docs/images/preview_blobs.png)<br>**Blobs** |
+| ![Cumulus](docs/images/preview_cumulus.png)<br>**Cumulus** | ![Stratus](docs/images/preview_stratus.png)<br>**Stratus** |
+| ![Cirrus](docs/images/preview_cirrus.png)<br>**Cirrus** | ![Mist](docs/images/preview_mist.png)<br>**Mist** |
+| ![Column](docs/images/preview_column.png)<br>**Column** | ![Ring](docs/images/preview_ring.png)<br>**Ring** |
 
 > **About these pictures.** They are offline previews, not engine frames:
 > [`readme_charts.rs`](feature/examples/readme_charts.rs) marches the shipped
@@ -66,7 +69,7 @@ Then, in the level editor:
 | `multiple_scattering` | 1.0 | 0 – 4 | Strength of the network's light. 1 is as trained, 0 turns it off |
 | `light_intensity` | 1.0 | 0 – 20 | Multiplier on lights, for this volume |
 | `density_source` | Preset | Preset, VolumeFile | Where the shape comes from |
-| `preset` | Clouds | 8 families | Which family |
+| `preset` | Clouds | 14 families | Which family |
 | `seed` | 1 | 0 – 100000 | Which member of the family |
 | `volume_asset` | empty | path | `.vol` file, relative to the project |
 | `volume_index` | 0 | 0 – 255 | Which volume of the file |
@@ -84,9 +87,16 @@ Middle slice through each 128³ preset (seed 1). White is empty, dark is dense.
 | ![](docs/images/slice_plume.png) | ![](docs/images/slice_shells.png) | ![](docs/images/slice_nebula.png) | ![](docs/images/slice_blocks.png) |
 | **Clouds** | **Smoke** | **Sheets** | **Blobs** |
 | ![](docs/images/slice_clouds.png) | ![](docs/images/slice_smoke.png) | ![](docs/images/slice_sheets.png) | ![](docs/images/slice_blobs.png) |
+| **Cumulus** | **Stratus** | **Cirrus** | **Mist** |
+| ![](docs/images/slice_cumulus.png) | ![](docs/images/slice_stratus.png) | ![](docs/images/slice_cirrus.png) | ![](docs/images/slice_mist.png) |
+| **Column** | **Ring** | | |
+| ![](docs/images/slice_column.png) | ![](docs/images/slice_ring.png) | | |
 
-These are the families the network was trained on, ported from its data
-generator, so a preset is always within what the network has seen.
+The first eight (Plume to Blobs) are the families the network was trained on,
+ported from its data generator, so they are within what it has seen. Cumulus,
+Stratus, Cirrus, Mist, Column and Ring were added for scene building: **the
+network was not trained on them**, so its multiple scattering is less certain
+there.
 
 ## Settings
 
@@ -235,6 +245,10 @@ step, local lights off.
 
 ## Limits
 
+- **Known bug, not yet fixed:** in the editor, on a large outdoor level, enabling
+  fog volumes turned the sky black and the fog did not appear. With the volumes
+  disabled or the plugin off, the same view rendered correctly. The cause is not
+  known. The pictures in this file are offline previews, not engine frames.
 - One sun; no sky or ambient light on the fog.
 - Lamps give single scattering only (the network was trained for one distant light).
 - Volumes do not shadow each other or the scene's surfaces.
