@@ -68,7 +68,7 @@ Then, in the level editor:
 | `anisotropy` | 0.4 | −0.85 – 0.85 | Positive scatters forward (glow around the sun), negative back |
 | `multiple_scattering` | 1.0 | 0 – 4 | Strength of the network's light. 1 is as trained, 0 turns it off |
 | `light_intensity` | 1.0 | 0 – 20 | Multiplier on lights, for this volume |
-| `density_source` | Preset | Preset, VolumeFile | Where the shape comes from |
+| `density_source` | Preset | Preset, VolumeFile, Simulated | Where the density comes from |
 | `preset` | Clouds | 14 families | Which family |
 | `seed` | 1 | 0 – 100000 | Which member of the family |
 | `volume_asset` | empty | path | `.vol` file, relative to the project |
@@ -98,6 +98,26 @@ Stratus, Cirrus, Mist, Column and Ring were added for scene building: **the
 network was not trained on them**, so its multiple scattering is less certain
 there.
 
+### Simulated fog and hard walls
+
+`density_source = Simulated` replaces the shape with a **simulation**: a density
+grid per volume that every frame advects along the wind plus curl-noise
+turbulence, refills at its windward edge, dissipates, and is **displaced around
+colliders flagged `fog_obstacle`** on the physics plugin's Collider component —
+a voxel inside a collider's shape holds no density, so fog flows around the
+wall and piles against its windward side. The wall follows the body: move or
+rotate the object (or let a rigid body carry it) and the fog parts around it.
+
+The cross-plugin seam is the engine's: physics derives one obstacle source row
+per flagged collider (`helio_neural_fog_api` owns the layout), this plugin's row
+join places each at its owner's transform on the GPU, and the simulation reads
+the placed rows — change-driven, nothing scans per frame. Mesh and convex-hull
+colliders have no compact shape yet and displace nothing.
+
+For a demo: add a Neural Fog Volume with **Simulated**, then a few objects with
+**Collider → fog_obstacle** on (a rigid body between them if you want it to
+move), and set the wind in the settings below.
+
 ## Settings
 
 Project settings, group **Neural Fog**.
@@ -110,6 +130,11 @@ Project settings, group **Neural Fog**.
 | Network Rate | every 2nd step | every step, 2nd, 4th |
 | Local Lights | on | Point and spot lights light the fog |
 | Responsiveness | 0.1 | 0.03 – 0.5: lower is smoother, slower to follow changes |
+| Simulation Resolution | 64 | 32, 64, 128: voxels along one side of a simulated volume's grid |
+| Simulation Wind Speed | 1.0 | 0 – 10 m/s the fog is carried at |
+| Simulation Wind Direction | 0° | around the world's up axis (0: along +X) |
+| Simulation Turbulence | 0.8 | 0 – 4 m/s of curl-noise swirl |
+| Simulation Dissipation | 0.05 | 0 – 1 per second the fog fades in place |
 
 **Debug views** (viewport): *Neural Fog: Scatter* shows the light the fog adds,
 on black; *Neural Fog: Transmittance* shows how much of the picture passes

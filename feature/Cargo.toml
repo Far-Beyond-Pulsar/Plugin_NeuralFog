@@ -11,6 +11,7 @@ gpu = []
 
 [dependencies]
 helio-light-api = { workspace = true }
+helio-neural-fog-api = { workspace = true }
 helio-scene-join = { workspace = true }
 helio-frame-api = { workspace = true }
 helio-feature-api = { workspace = true }

@@ -22,6 +22,7 @@ impl Feature for NeuralFogFeature {
         registrar.swappable::<NeuralFogPass>();
         registrar.consumes(helio_light_api::SCENE_LIGHTS);
         registrar.consumes(crate::NEURAL_FOG_VOLUME_ROWS);
+        registrar.consumes(crate::NEURAL_FOG_OBSTACLE_ROWS);
         registrar.node(
             pass_node(
                 "neural_fog",

@@ -50,15 +50,21 @@ pub struct NeuralFogSourceRow {
 impl NeuralFogSourceRow {
     /// The row of `fog`, registering its density shape.
     pub fn of(fog: &NeuralFogVolumeComponent) -> Self {
-        let shape_key = fog
-            .shape_source()
-            .map(helio_pass_neural_fog::shapes::register)
-            .unwrap_or(0);
+        let simulated = fog.density_source == DensitySource::Simulated;
+        let shape_key = if simulated {
+            // The simulation's marker, not an atlas shape.
+            helio_pass_neural_fog::SIMULATED_SHAPE_KEY
+        } else {
+            fog.shape_source()
+                .map(helio_pass_neural_fog::shapes::register)
+                .unwrap_or(0)
+        };
         Self {
             size: [fog.size[0], fog.size[1], fog.size[2], 0.0],
             inv: [0.0; 12],
-            // A volume with no shape holds no medium.
-            enabled: u32::from(fog.enabled && shape_key != 0),
+            // A volume with no shape holds no medium (a simulated one always
+            // has its grid).
+            enabled: u32::from(fog.enabled && (simulated || shape_key != 0)),
             shape_key,
             density: fog.density.max(0.0),
             anisotropy: fog.anisotropy.clamp(-0.85, 0.85),
@@ -119,10 +125,14 @@ pub fn derivation(
     device: &wgpu::Device,
     keys: helio_scene_join::RowJoinKeys,
 ) -> Box<dyn helio_scene_join::SceneDerivation> {
+    let key = helio_scene_join::BufferKey::of;
     Box::new(helio_pass_neural_fog::scene_rows::scene_rows(
         device,
         keys,
-        helio_scene_join::BufferKey::of(NEURAL_FOG_SOURCES_BUFFER),
+        helio_pass_neural_fog::scene_rows::NeuralFogRowSources {
+            volumes: key(NEURAL_FOG_SOURCES_BUFFER),
+            obstacles: key(helio_neural_fog_api::NEURAL_FOG_OBSTACLE_SOURCES_BUFFER),
+        },
     ))
 }
 
@@ -151,5 +161,14 @@ mod tests {
         fog.enabled = true;
         fog.density_source = DensitySource::VolumeFile;
         assert_eq!(NeuralFogSourceRow::of(&fog).enabled, 0);
+    }
+
+    #[test]
+    fn a_simulated_volume_derives_an_enabled_row_with_the_marker_key() {
+        let mut fog = NeuralFogVolumeComponent::default();
+        fog.density_source = DensitySource::Simulated;
+        let row = NeuralFogSourceRow::of(&fog);
+        assert_eq!(row.enabled, 1);
+        assert_eq!(row.shape_key, helio_pass_neural_fog::SIMULATED_SHAPE_KEY);
     }
 }

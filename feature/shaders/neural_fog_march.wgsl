@@ -4,6 +4,7 @@
 //!use shadow_lookup
 //!use shadow_visibility
 //!use neural_fog_mlp
+//!use neural_fog_volume_row
 
 // ── Neural fog: resolve and march ────────────────────────────────────────────
 //
@@ -23,7 +24,12 @@ const MAX_VOLUME_LIGHTS: u32 = 4u;
 const MAX_SHAPES: u32 = 8u;
 const MAX_STEPS: u32 = 128u;
 const MAX_LIGHT_SCAN: u32 = 256u;
+// Simulated volumes: the shape key a simulated volume's row carries, and the
+// bands of the simulation's density texture (a volume's band is its row).
+const SIMULATED_SHAPE_KEY: u32 = 0xfffffffeu;
+const MAX_SIM_VOLUMES: u32 = 8u;
 const NONE: u32 = 0xffffffffu;
+const NO_BAND: u32 = 0xfffffffeu;
 const NEAR_METRES: f32 = 0.05;
 const OPAQUE: f32 = 0.005;
 
@@ -40,23 +46,10 @@ struct NeuralFogGlobals {
     // Voxels along one side of a slot, and the slots stacked along z.
     atlas_side: u32,
     atlas_slots: u32,
+    // The simulation's voxels per side and bands stacked along z (0: none).
+    sim_side: u32,
+    sim_bands: u32,
     _pad: vec2<u32>,
-}
-
-struct VolumeRow {
-    inv0: vec4<f32>,
-    inv1: vec4<f32>,
-    inv2: vec4<f32>,
-    enabled: u32,
-    shape_key: u32,
-    density: f32,
-    anisotropy: f32,
-    // rgb albedo, w the multiple scattering's strength.
-    albedo: vec4<f32>,
-    // rgb emission per metre, w the edge fade (fraction of the half extent).
-    emission: vec4<f32>,
-    // xyz half extents in metres, w the light intensity multiplier.
-    extent: vec4<f32>,
 }
 
 struct Resolved {
@@ -84,6 +77,8 @@ struct Resolved {
 @group(0) @binding(13) var out_scatter: texture_storage_2d<rgba16float, write>;
 // x the in-scatter weighted mean distance, y the surface's view depth.
 @group(0) @binding(14) var out_info: texture_storage_2d<rgba16float, write>;
+// The simulated volumes' density (bands stacked along z like the atlas).
+@group(0) @binding(15) var sim_density: texture_3d<f32>;
 
 // ── Resolve: the sun, and each volume's local lights ─────────────────────────
 
@@ -142,12 +137,21 @@ fn slot_of(key: u32) -> u32 {
     return NONE;
 }
 
-// The shape in slot `slot` at `uvw` (0..1) and mip `level`; 0 outside. The
-// slots are stacked along z, so z is kept half a texel inside its own slot.
-fn shape_at(slot: u32, uvw: vec3<f32>, level: f32) -> f32 {
+// A volume's density at `uvw` (0..1) and mip `level`; 0 outside. A simulated
+// volume reads its band of the simulation's texture (`band`, the row index);
+// any other reads its shape's atlas slot. Both stack their slices along z, so
+// z is kept half a texel inside its own slice.
+fn shape_at(slot: u32, band: u32, uvw: vec3<f32>, level: f32) -> f32 {
     if any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0)) { return 0.0; }
-    let texels = max(f32(g.atlas_side) / exp2(level), 1.0);
+    let simulated = band != NO_BAND;
+    let side = select(g.atlas_side, g.sim_side, simulated);
+    let texels = max(f32(side) / exp2(level), 1.0);
     let half = 0.5 / texels;
+    if simulated {
+        let bands = max(g.sim_bands, 1u);
+        let z = (f32(band) + clamp(uvw.z, half, 1.0 - half)) / f32(bands);
+        return textureSampleLevel(sim_density, linear_samp, vec3<f32>(uvw.xy, z), level).r;
+    }
     let z = (f32(slot) + clamp(uvw.z, half, 1.0 - half)) / f32(g.atlas_slots);
     return textureSampleLevel(density_atlas, linear_samp, vec3<f32>(uvw.xy, z), level).r;
 }
@@ -227,35 +231,35 @@ fn exit_units(uvw: vec3<f32>, d: vec3<f32>) -> f32 {
 }
 
 // The light the volume itself lets through from the sun to `uvw` (four coarse probes).
-fn self_transmittance(slot: u32, p: Probes, uvw: vec3<f32>) -> f32 {
+fn self_transmittance(slot: u32, band: u32, p: Probes, uvw: vec3<f32>) -> f32 {
     let reach = exit_units(uvw, p.wi);
     if reach <= 1e-5 { return 1.0; }
     let seg = reach * 0.25;
-    let tau = shape_at(slot, uvw + p.wi * (seg * 0.5), 1.0)
-        + shape_at(slot, uvw + p.wi * (seg * 1.5), 2.0)
-        + shape_at(slot, uvw + p.wi * (seg * 2.5), 2.0)
-        + shape_at(slot, uvw + p.wi * (seg * 3.5), 3.0);
+    let tau = shape_at(slot, band, uvw + p.wi * (seg * 0.5), 1.0)
+        + shape_at(slot, band, uvw + p.wi * (seg * 1.5), 2.0)
+        + shape_at(slot, band, uvw + p.wi * (seg * 2.5), 2.0)
+        + shape_at(slot, band, uvw + p.wi * (seg * 3.5), 3.0);
     return exp(-min(tau * p.sigma_t * seg, 60.0));
 }
 
 // The network's twelve inputs (`weights` mirrors them in its tests): four
 // light-ward transmittances, two ambient-occlusion shells, then the local
 // density, albedo, extinction, anisotropy, phase angle and near-field step.
-fn encode_inputs(slot: u32, p: Probes, uvw: vec3<f32>, rho: f32, alpha: f32, g_aniso: f32, cos_phase: f32) -> array<f32, 12> {
+fn encode_inputs(slot: u32, band: u32, p: Probes, uvw: vec3<f32>, rho: f32, alpha: f32, g_aniso: f32, cos_phase: f32) -> array<f32, 12> {
     var f: array<f32, 12>;
     let reach = exit_units(uvw, p.wi);
     let d = vec4<f32>(min(0.05, reach), min(0.2, reach), min(0.8, reach), min(2.4, reach));
-    f[0] = exp(-shape_at(slot, uvw + p.wi * d.x, 0.0) * p.sigma_t * d.x);
-    f[1] = exp(-shape_at(slot, uvw + p.wi * d.y, 1.0) * p.sigma_t * d.y);
-    f[2] = exp(-shape_at(slot, uvw + p.wi * d.z, 2.0) * p.sigma_t * d.z);
-    f[3] = exp(-shape_at(slot, uvw + p.wi * d.w, 3.0) * p.sigma_t * d.w);
+    f[0] = exp(-shape_at(slot, band, uvw + p.wi * d.x, 0.0) * p.sigma_t * d.x);
+    f[1] = exp(-shape_at(slot, band, uvw + p.wi * d.y, 1.0) * p.sigma_t * d.y);
+    f[2] = exp(-shape_at(slot, band, uvw + p.wi * d.z, 2.0) * p.sigma_t * d.z);
+    f[3] = exp(-shape_at(slot, band, uvw + p.wi * d.w, 3.0) * p.sigma_t * d.w);
     let box_low = vec3<f32>(0.0);
     let box_high = vec3<f32>(1.0);
-    let ao0 = 0.5 * (shape_at(slot, clamp(uvw + p.a0 * 0.12, box_low, box_high), 4.0)
-        + shape_at(slot, clamp(uvw - p.a0 * 0.12, box_low, box_high), 4.0));
+    let ao0 = 0.5 * (shape_at(slot, band, clamp(uvw + p.a0 * 0.12, box_low, box_high), 4.0)
+        + shape_at(slot, band, clamp(uvw - p.a0 * 0.12, box_low, box_high), 4.0));
     f[4] = exp(-ao0 * p.sigma_t * 0.12);
-    let ao1 = 0.5 * (shape_at(slot, clamp(uvw + p.a1 * 0.32, box_low, box_high), 5.0)
-        + shape_at(slot, clamp(uvw - p.a1 * 0.32, box_low, box_high), 5.0));
+    let ao1 = 0.5 * (shape_at(slot, band, clamp(uvw + p.a1 * 0.32, box_low, box_high), 5.0)
+        + shape_at(slot, band, clamp(uvw - p.a1 * 0.32, box_low, box_high), 5.0));
     f[5] = exp(-ao1 * p.sigma_t * 0.32);
     f[6] = log(1.0 + rho * p.sigma_t);
     f[7] = alpha;
@@ -299,8 +303,17 @@ fn luminance(c: vec3<f32>) -> f32 {
 
 fn march_volume(index: u32, t0: f32, t1: f32, jitter: f32) {
     let v = volume_rows[index];
-    let slot = slot_of(v.shape_key);
-    if slot == NONE { return; }
+    var slot = NONE;
+    var band = NO_BAND;
+    if v.shape_key == SIMULATED_SHAPE_KEY {
+        // A simulated volume's density is its band of the simulation's
+        // texture; beyond the bands there is no medium to draw.
+        if index >= MAX_SIM_VOLUMES { return; }
+        band = index;
+    } else {
+        slot = slot_of(v.shape_key);
+        if slot == NONE { return; }
+    }
     let steps = clamp(g.steps, 8u, MAX_STEPS);
     let dt = (t1 - t0) / f32(steps);
     if dt <= 0.0 { return; }
@@ -334,7 +347,7 @@ fn march_volume(index: u32, t0: f32, t1: f32, jitter: f32) {
         let t = t0 + (f32(i) + jitter) * dt;
         let pos = ray.origin + ray.dir * t;
         let uvw = volume_uvw(v, pos);
-        let rho = shape_at(slot, uvw, 0.0) * edge_weight(v, uvw);
+        let rho = shape_at(slot, band, uvw, 0.0) * edge_weight(v, uvw);
         since++;
         if rho <= 0.0 { continue; }
         let sigma = rho * v.density;
@@ -346,10 +359,10 @@ fn march_volume(index: u32, t0: f32, t1: f32, jitter: f32) {
         if has_sun {
             let visible = shadowed(sun, pos);
             if visible > 0.0 {
-                light = albedo * sun_radiance * (sun_phase * visible * self_transmittance(slot, p, uvw));
+                light = albedo * sun_radiance * (sun_phase * visible * self_transmittance(slot, band, p, uvw));
                 if v.albedo.w > 0.0 && alpha > 1e-5 && taken > 1e-6 {
                     if !ms_valid || since >= interval {
-                        ms = mlp_eval(encode_inputs(slot, p, uvw, rho, alpha, aniso, dot(to_sun, -ray.dir)));
+                        ms = mlp_eval(encode_inputs(slot, band, p, uvw, rho, alpha, aniso, dot(to_sun, -ray.dir)));
                         ms_valid = true;
                         since = 0u;
                     }

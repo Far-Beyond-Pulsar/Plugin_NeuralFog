@@ -24,8 +24,8 @@ use pulsar_scenedb::gpu::{BufferHandle, BufferKey};
 use crate::shapes::ShapeCache;
 use crate::weights::MlpWeights;
 use crate::{
-    NeuralFogSettings, NeuralFogVolumeRow, MAX_SHAPES, NEURAL_FOGGED_HDR, NEURAL_FOG_VOLUMES,
-    SHAPE_SIDE,
+    NeuralFogSettings, NeuralFogVolumeRow, MAX_SHAPES, MAX_SIM_VOLUMES, NEURAL_FOGGED_HDR,
+    NEURAL_FOG_OBSTACLES, NEURAL_FOG_VOLUMES, SIMULATED_SHAPE_KEY, SHAPE_SIDE,
 };
 
 /// The first of the neural fog debug views' modes.
@@ -53,6 +53,8 @@ fn debug_view_of(mode: u32) -> u32 {
 
 const WEIGHTS_FILE: &[u8] = include_bytes!("../assets/weights.bin");
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// The simulation's fixed step in seconds.
+const SIM_DT: f32 = 1.0 / 60.0;
 /// `Resolved` in the march shader: four words, 64 counts, 256 light indices.
 const RESOLVED_BYTES: u64 = (4 + 64 + 256) * 4;
 const ROW_BYTES: u64 = std::mem::size_of::<NeuralFogVolumeRow>() as u64;
@@ -69,7 +71,54 @@ struct Globals {
     local_lights: u32,
     atlas_side: u32,
     atlas_slots: u32,
-    _pad: [u32; 2],
+    // The simulation's voxels per side and bands stacked along z (0: none).
+    sim_side: u32,
+    sim_bands: u32,
+    // Four words: the shader's struct pads to its 16-byte alignment (96 bytes
+    // in all), and this mirrors that size.
+    _pad: [u32; 4],
+}
+
+/// `SimParams` in the simulation shader (`shaders/neural_fog_sim.wgsl`).
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SimParams {
+    side: u32,
+    bands: u32,
+    dt: f32,
+    time: f32,
+    /// xyz the wind's world direction (unit), w its speed in metres per second.
+    wind: [f32; 4],
+    turbulence: f32,
+    dissipation: f32,
+    inflow: f32,
+    frame: u32,
+    // Four words: the shader's struct pads to its 16-byte alignment (64 bytes
+    // in all), and this mirrors that size.
+    _pad: [u32; 4],
+}
+
+/// The simulated volumes' density: a ping-pong pair of 3D textures whose bands
+/// (a band is one volume's row index) stack along z like the shape atlas. Each
+/// view keeps its texture alive; `sim_write_idx` says which was written last.
+struct SimTextures {
+    side: u32,
+    bands: u32,
+    textures: [wgpu::Texture; 2],
+    views: [wgpu::TextureView; 2],
+}
+
+impl SimTextures {
+    /// The pair as `(read, write)` for this frame's step.
+    fn pair(&self, write_idx: usize) -> (&wgpu::TextureView, &wgpu::TextureView) {
+        let read = 1 - write_idx;
+        (&self.views[read], &self.views[write_idx])
+    }
+
+    /// The texture written most recently.
+    fn latest(&self, write_idx: usize) -> &wgpu::Texture {
+        &self.textures[write_idx]
+    }
 }
 
 #[repr(C)]
@@ -177,6 +226,8 @@ pub struct NeuralFogPass {
     resolve_pipeline: wgpu::ComputePipeline,
     march_pipeline: wgpu::ComputePipeline,
     march_layout: wgpu::BindGroupLayout,
+    sim_pipeline: wgpu::ComputePipeline,
+    sim_layout: wgpu::BindGroupLayout,
     temporal_pipeline: wgpu::ComputePipeline,
     temporal_layout: wgpu::BindGroupLayout,
     composite_pipeline: wgpu::RenderPipeline,
@@ -187,17 +238,29 @@ pub struct NeuralFogPass {
     globals: wgpu::Buffer,
     weights: wgpu::Buffer,
     resolved: wgpu::Buffer,
+    sim_params: wgpu::Buffer,
     temporal_params: wgpu::Buffer,
     composite_params: wgpu::Buffer,
     fallback_lights: wgpu::Buffer,
     fallback_matrices: wgpu::Buffer,
     fallback_reprojection: wgpu::Buffer,
+    /// Stands in for an obstacle buffer no join published (no physics plugin).
+    fallback_obstacles: wgpu::Buffer,
     fallback_shadow: wgpu::TextureView,
+    /// Stands in for the simulation's density until a volume simulates.
+    fallback_density: wgpu::TextureView,
 
     cache: GpuCache,
     shapes: ShapeCache,
     keys: KeyReadback,
     liveness: helio_core::SceneBufferLiveness,
+    /// The simulated volumes' density grids, made when one goes live and
+    /// remade when the resolution or the band count outgrows them.
+    sim_textures: Option<SimTextures>,
+    /// Whether any live volume row asks for simulation (the key readback's).
+    simulating: bool,
+    sim_write_idx: usize,
+    sim_time: f32,
     targets: Option<Targets>,
     quiet: bool,
     debug_mode: u32,
@@ -271,13 +334,14 @@ fn bind(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEnt
 
 impl NeuralFogPass {
     /// The snippets the march's shader reads.
-    pub fn march_snippets() -> [helio_core::shader::ShaderSnippet; 5] {
+    pub fn march_snippets() -> [helio_core::shader::ShaderSnippet; 6] {
         [
             helio_light_api::LIGHT_LIST_SNIPPET,
             helio_light_api::SHADOW_ATLAS_SNIPPET,
             helio_light_api::SHADOW_LOOKUP_SNIPPET,
             helio_light_api::SHADOW_VISIBILITY_SNIPPET,
             crate::MLP_SNIPPET,
+            crate::VOLUME_ROW_SNIPPET,
         ]
     }
 
@@ -368,12 +432,51 @@ impl NeuralFogPass {
                 entry(12, compute, filtering),
                 entry(13, compute, storage_texture_ty()),
                 entry(14, compute, storage_texture_ty()),
+                entry(
+                    15,
+                    compute,
+                    texture_ty(float(true), wgpu::TextureViewDimension::D3),
+                ),
             ],
         );
         let march_pl = pipeline_layout(&march_layout);
         let resolve_pipeline =
             pipeline(&march_shader, &march_pl, "Neural Fog Resolve", "cs_resolve");
         let march_pipeline = pipeline(&march_shader, &march_pl, "Neural Fog March", "cs_march");
+
+        // The simulation: the volume rows and the placed obstacle rows in,
+        // last frame's density band out, this frame's into the other texture.
+        let sim_shader = helio_core::shader::module_with(
+            device,
+            "Neural Fog Sim",
+            helio_core::include_wgsl!("../shaders/neural_fog_sim.wgsl"),
+            &[crate::VOLUME_ROW_SNIPPET],
+        );
+        let sim_layout = layout(
+            "Neural Fog Sim BGL",
+            &[
+                entry(0, compute, uniform),
+                entry(1, compute, ro),
+                entry(2, compute, ro),
+                entry(
+                    3,
+                    compute,
+                    texture_ty(float(true), wgpu::TextureViewDimension::D3),
+                ),
+                entry(4, compute, filtering),
+                entry(5, compute, wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                }),
+            ],
+        );
+        let sim_pipeline = pipeline(
+            &sim_shader,
+            &pipeline_layout(&sim_layout),
+            "Neural Fog Sim",
+            "cs_simulate",
+        );
 
         let temporal_shader = helio_core::shader::module_with(
             device,
@@ -497,6 +600,27 @@ impl NeuralFogPass {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 ..Default::default()
             });
+        // Stands in for the simulation's density and for an obstacle buffer no
+        // join published: 1x1x1 of zeros, which reads as no medium and no wall.
+        let empty_3d = |label: &str, format: wgpu::TextureFormat| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: 1,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D3,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let fallback_density = empty_3d("Neural Fog Empty Density", FORMAT);
 
         Self {
             settings,
@@ -507,6 +631,8 @@ impl NeuralFogPass {
             resolve_pipeline,
             march_pipeline,
             march_layout,
+            sim_pipeline,
+            sim_layout,
             temporal_pipeline,
             temporal_layout,
             composite_pipeline,
@@ -526,6 +652,7 @@ impl NeuralFogPass {
                 RESOLVED_BYTES,
                 wgpu::BufferUsages::STORAGE,
             ),
+            sim_params: buffer(device, "Neural Fog Sim Params", 64, uniform_usage),
             temporal_params: buffer(device, "Neural Fog Temporal Params", 16, uniform_usage),
             composite_params: buffer(device, "Neural Fog Composite Params", 16, uniform_usage),
             fallback_lights: buffer(device, "Neural Fog No Lights", 128, storage),
@@ -536,11 +663,18 @@ impl NeuralFogPass {
                 history::HistoryReprojection::BYTES,
                 uniform_usage,
             ),
+            // One zeroed obstacle row: an unplaced row pushes nothing.
+            fallback_obstacles: buffer(device, "Neural Fog No Obstacles", 80, storage),
             fallback_shadow,
+            fallback_density,
             cache: GpuCache::new(),
             shapes: ShapeCache::default(),
             keys: KeyReadback::new(),
             liveness: helio_core::SceneBufferLiveness::default(),
+            sim_textures: None,
+            simulating: false,
+            sim_write_idx: 0,
+            sim_time: 0.0,
             targets: None,
             quiet: true,
             debug_mode: 0,
@@ -620,6 +754,101 @@ impl NeuralFogPass {
         });
         self.history_valid = false;
     }
+
+    /// The simulation's density grids at the settings' resolution, made or
+    /// remade (and zeroed) when they do not exist yet or outgrew them.
+    fn ensure_sim_textures(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let side = self.settings.sim_side.clamp(8, 256);
+        // Bands grow with the highest simulated row; a band is a row index.
+        let bands = self
+            .keys
+            .keys
+            .iter()
+            .rposition(|&k| k == SIMULATED_SHAPE_KEY)
+            .map_or(1, |row| (row + 1).min(MAX_SIM_VOLUMES as usize))
+            as u32;
+        if let Some(textures) = self.sim_textures.as_ref() {
+            if textures.side == side && textures.bands >= bands {
+                return;
+            }
+        }
+        let make = |label: &str| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: side * bands,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D3,
+                format: FORMAT,
+                // COPY_DST: the zeroed buffer that empties a fresh grid.
+                // COPY_SRC: reading the density back (tests, debug views).
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let read = make("Neural Fog Sim Density Read");
+        let write = make("Neural Fog Sim Density Write");
+        // Both start empty: the first step advects nothing into a fresh grid.
+        // A zeroed buffer copied over both (the device need not have the
+        // clear-texture feature); wgpu keeps it alive until the copy runs.
+        let row_bytes = side * 8;
+        let zeros = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Neural Fog Sim Density Zeros"),
+            size: u64::from(row_bytes) * u64::from(side) * u64::from(side) * u64::from(bands),
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for texture in [&read, &write] {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &zeros,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row_bytes),
+                        rows_per_image: Some(side),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: side * bands,
+                },
+            );
+        }
+        queue.submit([encoder.finish()]);
+        let views = [
+            read.create_view(&Default::default()),
+            write.create_view(&Default::default()),
+        ];
+        self.sim_textures = Some(SimTextures {
+            side,
+            bands,
+            textures: [read, write],
+            views,
+        });
+        self.sim_write_idx = 0;
+    }
+
+    /// The simulation's density texture as written most recently, for tests
+    /// and debug views. `None` until a volume simulates.
+    pub fn sim_density(&self) -> Option<&wgpu::Texture> {
+        let textures = self.sim_textures.as_ref()?;
+        Some(textures.latest(self.sim_write_idx))
+    }
 }
 
 impl RenderPass for NeuralFogPass {
@@ -628,7 +857,11 @@ impl RenderPass for NeuralFogPass {
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
-        &[helio_light_api::LIGHT_LIST, NEURAL_FOG_VOLUMES]
+        &[
+            helio_light_api::LIGHT_LIST,
+            NEURAL_FOG_VOLUMES,
+            NEURAL_FOG_OBSTACLES,
+        ]
     }
 
     fn reads(&self) -> &'static [&'static str] {
@@ -689,8 +922,15 @@ impl RenderPass for NeuralFogPass {
         self.keys
             .update(ctx.device, ctx.queue, rows.filter(|_| live));
         self.shapes.update(ctx.device, ctx.queue, &self.keys.keys);
-        // Nothing to draw until a volume is live and its shape is ready.
-        self.quiet = !live || self.shapes.atlas().is_none();
+        // A simulated volume needs no atlas shape: its density comes from the
+        // simulation's texture. Nothing to draw until a volume is live and
+        // either its shape or the simulation is ready.
+        self.simulating = live && self.keys.keys.contains(&SIMULATED_SHAPE_KEY);
+        if self.simulating {
+            self.ensure_sim_textures(ctx.device, ctx.queue);
+        }
+        let atlas_ready = self.shapes.atlas().is_some();
+        self.quiet = !live || (!atlas_ready && !self.simulating);
         Ok(())
     }
 
@@ -738,9 +978,12 @@ impl RenderPass for NeuralFogPass {
             })?;
 
         // No shape ready yet (only reached when the input cannot be aliased):
-        // one empty slot, so the march finds no medium.
-        let Some((atlas, keys)) = self.shapes.atlas() else {
-            return Ok(());
+        // one empty atlas, so only simulated volumes find a medium.
+        const NO_KEYS: [u32; 0] = [];
+        let (atlas, keys): (&wgpu::TextureView, &[u32]) = match self.shapes.atlas() {
+            Some(pair) => pair,
+            None if !self.simulating => return Ok(()),
+            None => (&self.fallback_density, &NO_KEYS),
         };
         let mut slot_keys = [0u32; MAX_SHAPES as usize];
         slot_keys[..keys.len()].copy_from_slice(keys);
@@ -770,7 +1013,12 @@ impl RenderPass for NeuralFogPass {
                 local_lights: u32::from(self.settings.local_lights),
                 atlas_side: SHAPE_SIDE,
                 atlas_slots: slots,
-                _pad: [0; 2],
+                sim_side: self
+                    .sim_textures
+                    .as_ref()
+                    .map_or(0, |t| t.side),
+                sim_bands: self.sim_textures.as_ref().map_or(0, |t| t.bands),
+                _pad: [0; 4],
             }),
         );
         ctx.queue.write_buffer(
@@ -817,6 +1065,13 @@ impl RenderPass for NeuralFogPass {
         else {
             return Ok(());
         };
+        // The colliders' placed obstacle rows; with no physics plugin the join
+        // publishes an empty table, and without even that one zeroed row.
+        let obstacles = ctx
+            .scene_buffers
+            .get(BufferKey::of(NEURAL_FOG_OBSTACLES))
+            .map(|h| h.buffer.clone())
+            .unwrap_or_else(|| self.fallback_obstacles.clone());
 
         self.cache.end_frame();
         let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry<'_>]| {
@@ -829,6 +1084,64 @@ impl RenderPass for NeuralFogPass {
                 },
             )
         };
+        // The simulation steps before the march reads what it wrote: last
+        // frame's density in, this frame's into the other texture of the pair.
+        let sim_density = if self.simulating {
+            let Some(textures) = self.sim_textures.as_ref() else {
+                return Ok(());
+            };
+            let (side, bands) = (textures.side, textures.bands);
+            let next = self.sim_write_idx ^ 1;
+            self.sim_write_idx = next;
+            let (read_view, write_view) = textures.pair(next);
+            // A fixed step: the fog evolves at one rate whatever the frame
+            // rate is, and a slow frame never takes an oversized advection.
+            let dt = SIM_DT;
+            self.sim_time += dt;
+            let yaw = self.settings.wind_yaw_deg.to_radians();
+            ctx.queue.write_buffer(
+                &self.sim_params,
+                0,
+                bytemuck::bytes_of(&SimParams {
+                    side,
+                    bands,
+                    dt,
+                    time: self.sim_time,
+                    wind: [yaw.cos(), 0.0, yaw.sin(), self.settings.wind_speed],
+                    turbulence: self.settings.turbulence,
+                    dissipation: self.settings.dissipation,
+                    inflow: 1.0,
+                    frame: self.frame,
+                    _pad: [0; 4],
+                }),
+            );
+            let sim_group = group(
+                &self.sim_layout,
+                &[
+                    bind(0, self.sim_params.as_entire_binding()),
+                    bind(1, rows.as_entire_binding()),
+                    bind(2, obstacles.as_entire_binding()),
+                    bind(3, view(read_view)),
+                    bind(4, wgpu::BindingResource::Sampler(&self.linear_sampler)),
+                    bind(5, view(write_view)),
+                ],
+            );
+            {
+                let mut cmds = ctx.graphics_cmds();
+                let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("Neural Fog Sim"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.sim_pipeline);
+                pass.set_bind_group(0, &sim_group, &[]);
+                let tiles = side.div_ceil(4);
+                pass.dispatch_workgroups(tiles, tiles, (bands * side).div_ceil(4));
+            }
+            Some(write_view.clone())
+        } else {
+            None
+        };
+
         let march_group = group(
             &self.march_layout,
             &[
@@ -847,6 +1160,10 @@ impl RenderPass for NeuralFogPass {
                 bind(12, wgpu::BindingResource::Sampler(&self.linear_sampler)),
                 bind(13, view(&targets.scatter)),
                 bind(14, view(&targets.info)),
+                bind(
+                    15,
+                    sim_density.as_ref().map_or(view(&self.fallback_density), view),
+                ),
             ],
         );
         let temporal_group = group(

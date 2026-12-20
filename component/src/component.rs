@@ -16,6 +16,9 @@ pub enum DensitySource {
     Preset,
     /// A `.vol` file (`NVVOL001`) in the project.
     VolumeFile,
+    /// Simulated: a density grid that advects with the wind and turbulence
+    /// and is displaced around colliders flagged `fog_obstacle` (physics).
+    Simulated,
 }
 
 /// The density families: the first eight are the ones the network was trained on.
@@ -125,13 +128,15 @@ impl Default for NeuralFogVolumeComponent {
 }
 
 impl NeuralFogVolumeComponent {
-    /// What makes this volume's density; `None` with no file chosen.
+    /// What makes this volume's density; `None` with no file chosen or a
+    /// simulated volume (its density comes from the simulation).
     pub fn shape_source(&self) -> Option<ShapeSource> {
         match self.density_source {
             DensitySource::Preset => Some(ShapeSource::Preset {
                 kind: self.preset.kind(),
                 seed: self.seed.max(0) as u32,
             }),
+            DensitySource::Simulated => None,
             DensitySource::VolumeFile => {
                 let file = self.volume_asset.trim();
                 if file.is_empty() {
