@@ -333,6 +333,11 @@ fn bind(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEnt
 }
 
 impl NeuralFogPass {
+    /// The snippets the simulation's shader reads.
+    pub fn sim_snippets() -> [helio_core::shader::ShaderSnippet; 2] {
+        [crate::VOLUME_ROW_SNIPPET, helio_frame_api::collision::SNIPPET]
+    }
+
     /// The snippets the march's shader reads.
     pub fn march_snippets() -> [helio_core::shader::ShaderSnippet; 6] {
         [
@@ -450,7 +455,7 @@ impl NeuralFogPass {
             device,
             "Neural Fog Sim",
             helio_core::include_wgsl!("../shaders/neural_fog_sim.wgsl"),
-            &[crate::VOLUME_ROW_SNIPPET],
+            &Self::sim_snippets(),
         );
         let sim_layout = layout(
             "Neural Fog Sim BGL",
@@ -664,7 +669,12 @@ impl NeuralFogPass {
                 uniform_usage,
             ),
             // One zeroed obstacle row: an unplaced row pushes nothing.
-            fallback_obstacles: buffer(device, "Neural Fog No Obstacles", 80, storage),
+            fallback_obstacles: buffer(
+                device,
+                "Neural Fog No Obstacles",
+                std::mem::size_of::<helio_frame_api::collision::PlacedCollider>() as u64,
+                storage,
+            ),
             fallback_shadow,
             fallback_density,
             cache: GpuCache::new(),
