@@ -131,7 +131,6 @@ pub fn derivation(
         keys,
         helio_pass_neural_fog::scene_rows::NeuralFogRowSources {
             volumes: key(NEURAL_FOG_SOURCES_BUFFER),
-            obstacles: key(helio_neural_fog_api::NEURAL_FOG_OBSTACLE_SOURCES_BUFFER),
         },
     ))
 }

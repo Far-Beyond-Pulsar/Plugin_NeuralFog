@@ -93,16 +93,10 @@ fn the_shaders_validate() {
 }
 
 #[test]
-fn the_obstacle_placement_validates() {
-    let source = helio_scene_join::placement_source(Some(&crate::scene_rows::OBSTACLE_PLACEMENT));
-    validates(&source, &[]);
-}
-
-#[test]
 fn the_sim_shader_validates() {
     validates(
         include_str!("../shaders/neural_fog_sim.wgsl"),
-        &[crate::VOLUME_ROW_SNIPPET],
+        &crate::NeuralFogPass::sim_snippets(),
     );
 }
 
@@ -124,11 +118,14 @@ fn sim_constants_match_the_crate_in_both_shaders() {
 }
 
 #[test]
-fn the_obstacle_row_is_what_the_join_writes() {
-    assert_eq!(std::mem::size_of::<crate::NeuralFogObstacleRow>(), 20 * 4);
+fn the_obstacle_rows_are_the_frames_placed_colliders() {
     assert_eq!(
-        crate::scene_rows::NEURAL_FOG_OBSTACLE_SOURCE_ROW_BYTES,
-        12 * 4
+        crate::NEURAL_FOG_OBSTACLE_ROWS.name(),
+        crate::NEURAL_FOG_OBSTACLES
+    );
+    assert_eq!(
+        helio_core::BufferContract::<helio_frame_api::collision::PlacedCollider>::ROW_BYTES,
+        u64::from(helio_frame_api::collision::PLACED_WORDS) * 4
     );
 }
 

@@ -5,7 +5,7 @@ name = "Neural Fog"
 description = "Fog volumes whose multiple scattering comes from a small neural network: their component, rows and renderer feature"
 enabled_by_default = true
 provides = [
-  { id = "pulsar.neural_fog.rows", kind = "buffer", members = ["neural_fog_volumes"] },
+  { id = "pulsar.neural_fog.rows", kind = "buffer", members = ["neural_fog_volumes", "neural_fog_obstacles"] },
 ]
 # Optional: without the lights the volumes are lit by nothing and only dim and emit.
 requires = [

@@ -17,6 +17,7 @@ gpu = []
 [dependencies]
 engine_class_derive = { workspace = true }
 engine_state = { workspace = true }
+engine_fs = { workspace = true }
 pulsar_reflection = { workspace = true }
 pulsar_scenedb = { workspace = true }
 pulsar_scenedb_derive = { workspace = true }
@@ -32,8 +33,6 @@ wgpu = { workspace = true }
 helio-feature-api = { workspace = true }
 helio-scene-join = { workspace = true }
 helio-pass-neural-fog = { workspace = true }
-# Neural fog's api: the obstacle source rows physics derives for colliders.
-helio-neural-fog-api = { workspace = true }
 
 [lints]
 workspace = true

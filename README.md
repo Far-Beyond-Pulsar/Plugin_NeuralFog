@@ -103,19 +103,21 @@ there.
 `density_source = Simulated` replaces the shape with a **simulation**: a density
 grid per volume that every frame advects along the wind plus curl-noise
 turbulence, refills at its windward edge, dissipates, and is **displaced around
-colliders flagged `fog_obstacle`** on the physics plugin's Collider component —
+colliders with Affects Fluids on** (the physics plugin's Collider component) —
 a voxel inside a collider's shape holds no density, so fog flows around the
 wall and piles against its windward side. The wall follows the body: move or
 rotate the object (or let a rigid body carry it) and the fog parts around it.
 
-The cross-plugin seam is the engine's: physics derives one obstacle source row
-per flagged collider (`helio_neural_fog_api` owns the layout), this plugin's row
-join places each at its owner's transform on the GPU, and the simulation reads
-the placed rows — change-driven, nothing scans per frame. Mesh and convex-hull
+The cross-plugin seam is the frame's collision source contract
+(`helio_frame_api::collision`): physics derives one source row per collider,
+this plugin's row join places those flagged for fluids at their owners'
+transforms on the GPU (`collision::table`), and the simulation tests voxels
+against them with the contract's `placed_collider_sdf` — change-driven, nothing
+scans per frame. Without physics nothing is placed. Mesh and convex-hull
 colliders have no compact shape yet and displace nothing.
 
 For a demo: add a Neural Fog Volume with **Simulated**, then a few objects with
-**Collider → fog_obstacle** on (a rigid body between them if you want it to
+**Collider → Affects Fluids** on (a rigid body between them if you want it to
 move), and set the wind in the settings below.
 
 ## Settings

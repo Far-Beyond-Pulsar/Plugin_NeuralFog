@@ -7,33 +7,19 @@ category = "Rendering"
 world_registered = true
 own_gpu_columns = true
 owner = "neural_fog_component::component"
-disposition = "render. Its derived source row is written on every insert, write, removal and replay; the plugin's row join places it into neural_fog_volumes, which the neural fog pass reads. A `Simulated` density source carries the simulation's marker key: its density is a grid that advects with the wind and turbulence and is displaced around colliders flagged `fog_obstacle` (physics)"
+disposition = "render. Its derived source row is written on every insert, write, removal and replay; the plugin's row join places it into neural_fog_volumes, which the neural fog pass reads. A `Simulated` density source carries the simulation's marker key: its density is a grid that advects with the wind and turbulence and is displaced around the frame's collision sources flagged for fluids (helio_frame_api::collision; physics derives them from colliders with `affects_fluids`)"
 target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"
 test = "plugins/vendor/neural_fog/component/src/lib.rs"
-status = "verified"
-
-[[schema]]
-type = "NeuralFogObstacleRow"
-path = "helio_pass_neural_fog::NeuralFogObstacleRow"
-buffers = ["neural_fog_obstacles"]
-clears_on_remove = false
-releases_var_len = false
-registered = true
-writer = "the plugin's row join, from the obstacle source rows physics derives under `neural_fog_obstacle_sources` (helio_neural_fog_api), placed at each collider's owner"
-owner = "helio_pass_neural_fog::scene_rows"
-disposition = "keep: the simulation's hard walls; a voxel inside any placed row's shape holds no density"
-target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"
-test = "plugins/vendor/neural_fog/tests/scene_rows.rs (colliders_flagged_fog_obstacle_become_placed_obstacles)"
 status = "verified"
 
 # ── GPU buffer keys ─────────────────────────────────────────────
 
 [[buffer]]
 key = "neural_fog_obstacles"
-producers = ["NeuralFogObstacleRow"]
+producers = ["PlacedCollider"]
 consumers = []
 owner = "helio_pass_neural_fog::scene_rows"
-disposition = "keep: the join's placed obstacle rows, read by the simulation; empty without physics"
+disposition = "keep: the join's placed collision sources (helio_frame_api::collision::PlacedCollider, the frame's placement, flagged for fluids), read by the simulation; empty without a producer"
 target_contract = "Phase 4; 09-component-structure-and-graph-boundary.md"
-test = "plugins/vendor/neural_fog/tests/scene_rows.rs (colliders_flagged_fog_obstacle_become_placed_obstacles)"
+test = "plugins/vendor/neural_fog/tests/scene_rows.rs (colliders_flagged_for_fluids_become_placed_obstacles, only_sources_meant_for_fluids_are_placed, without_a_producer_nothing_is_placed)"
 status = "verified"

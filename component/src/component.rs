@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use engine_class_derive::{engine_class, world_component};
 use helio_pass_neural_fog::presets::VolumeKind;
-use helio_pass_neural_fog::shapes::ShapeSource;
+use engine_fs::virtual_fs;
+use helio_pass_neural_fog::shapes::{ShapeFiles, ShapeSource};
 use pulsar_reflection::Reflectable;
 use serde::{Deserialize, Serialize};
 
@@ -17,7 +18,7 @@ pub enum DensitySource {
     /// A `.vol` file (`NVVOL001`) in the project.
     VolumeFile,
     /// Simulated: a density grid that advects with the wind and turbulence
-    /// and is displaced around colliders flagged `fog_obstacle` (physics).
+    /// and is displaced around colliders flagged for fluids (`helio_frame_api::collision`).
     Simulated,
 }
 
@@ -150,11 +151,23 @@ impl NeuralFogVolumeComponent {
                 Some(ShapeSource::File {
                     path,
                     index: self.volume_index.max(0) as u32,
+                    files: PROJECT_FILES,
                 })
             }
         }
     }
 }
+
+/// `.vol` files come through the engine's file layer, so those of a remote
+/// project load too.
+const PROJECT_FILES: ShapeFiles = ShapeFiles {
+    read: |path| virtual_fs::read_file(path).map_err(|e| format!("{}: {e}", path.display())),
+    modified: |path| {
+        let meta = virtual_fs::metadata(path).ok()?;
+        meta.modified_ns
+            .or_else(|| meta.modified.map(|s| u128::from(s) * 1_000_000_000))
+    },
+};
 
 #[world_component]
 impl NeuralFogVolumeComponent {}

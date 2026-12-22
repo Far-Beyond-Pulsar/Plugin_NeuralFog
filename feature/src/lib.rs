@@ -102,37 +102,12 @@ unsafe impl pulsar_scenedb::Pod for NeuralFogVolumeRow {}
 pub const NEURAL_FOG_VOLUME_ROWS: helio_core::BufferContract<NeuralFogVolumeRow> =
     helio_core::BufferContract::new(NEURAL_FOG_VOLUMES);
 
-/// One placed obstacle (20 words): the frame-to-shape-local transform, then
-/// what the shape is and how its push fades. The row join writes it from a
-/// collider's source row ([`helio_neural_fog_api`]) at its owner's transform;
-/// `shaders/rows_neural_fog_obstacle.wgsl` and the simulation read this layout.
-/// Every field is a scalar or a `vec4`: the shader's struct must land on the
-/// same offsets (a `vec3` would align to 16 here and not in WGSL).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-pub struct NeuralFogObstacleRow {
-    /// Three rows of a 3x4 affine matrix taking a point of the frame into
-    /// the shape's local space (its origin at the shape's centre).
-    pub inv: [[f32; 4]; 3],
-    /// The [`helio_neural_fog_api::shape`] kind.
-    pub kind: u32,
-    /// A box's half extents (`xyz`); otherwise radius, full length along the
-    /// axis and the axis (0 X, 1 Y, 2 Z).
-    pub dims: [f32; 3],
-    /// How far past the shape's bounds the push fades out, in metres.
-    pub softness: f32,
-    /// How strongly the collider pushes the fog it moves through.
-    pub strength: f32,
-    /// Padding (zero).
-    pub _pad: [u32; 2],
-}
-
-// SAFETY: `#[repr(C)]` bytemuck `Pod` row with no padding holes beyond `_pad`.
-unsafe impl pulsar_scenedb::Pod for NeuralFogObstacleRow {}
-
-/// The buffer the simulation reads [`NeuralFogObstacleRow`]s from.
-pub const NEURAL_FOG_OBSTACLE_ROWS: helio_core::BufferContract<NeuralFogObstacleRow> =
-    helio_core::BufferContract::new(NEURAL_FOG_OBSTACLES);
+/// The colliders the simulation displaces fog around: the frame's collision
+/// sources flagged for fluids (`helio_frame_api::collision`), placed by the
+/// plugin's join into the first [`MAX_OBSTACLES`] rows.
+pub const NEURAL_FOG_OBSTACLE_ROWS: helio_core::BufferContract<
+    helio_frame_api::collision::PlacedCollider,
+> = helio_core::BufferContract::new(NEURAL_FOG_OBSTACLES);
 
 #[cfg(test)]
 pub(crate) const MARCH_SHADER: &str = include_str!("../shaders/neural_fog_march.wgsl");
