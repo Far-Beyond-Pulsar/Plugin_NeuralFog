@@ -9,8 +9,9 @@
 //! z, `R8Unorm` with mips, about 2.4 MB a shape.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::presets::VolumeKind;
 use crate::volume::{build_mip_bytes, parse_vol_bytes, MipMode, VolumeData};
@@ -32,7 +33,30 @@ pub enum ShapeSource {
     File {
         path: PathBuf,
         index: u32,
+        files: ShapeFiles,
     },
+}
+
+/// How the host reads a `.vol` file: the pass only parses it, and has no say
+/// in where projects are stored. Both may block, and are called on a worker.
+/// Not part of which shape a source names, so any two compare equal.
+#[derive(Clone, Copy, Debug)]
+pub struct ShapeFiles {
+    pub read: fn(&Path) -> Result<Vec<u8>, String>,
+    /// When the file last changed, in nanoseconds; `None` if unknown.
+    pub modified: fn(&Path) -> Option<u128>,
+}
+
+impl PartialEq for ShapeFiles {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ShapeFiles {}
+
+impl std::hash::Hash for ShapeFiles {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
 }
 
 impl ShapeSource {
@@ -49,7 +73,7 @@ impl ShapeSource {
                 feed(&[0, *kind as u8]);
                 feed(&seed.to_le_bytes());
             }
-            ShapeSource::File { path, index } => {
+            ShapeSource::File { path, index, .. } => {
                 feed(&[1]);
                 feed(path.to_string_lossy().as_bytes());
                 feed(&index.to_le_bytes());
@@ -64,9 +88,8 @@ impl ShapeSource {
             ShapeSource::Preset { kind, seed } => {
                 crate::presets::generate_volume(*kind, *seed, SHAPE_SIDE)
             }
-            ShapeSource::File { path, index } => {
-                #[allow(clippy::disallowed_methods)] // Runs on a helio-tasks worker.
-                let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            ShapeSource::File { path, index, files } => {
+                let bytes = (files.read)(path)?;
                 let mut volumes = parse_vol_bytes(&bytes)?;
                 let count = volumes.len();
                 if *index as usize >= count {
@@ -81,11 +104,11 @@ impl ShapeSource {
         Ok(Shape::from_volume(&volume))
     }
 
-    #[allow(clippy::disallowed_methods)]
-    fn modified(&self) -> Option<std::time::SystemTime> {
+    /// When its file last changed. Asks the host: call it off the frame.
+    fn modified(&self) -> Option<u128> {
         match self {
             ShapeSource::Preset { .. } => None,
-            ShapeSource::File { path, .. } => std::fs::metadata(path).ok()?.modified().ok(),
+            ShapeSource::File { path, files, .. } => (files.modified)(path),
         }
     }
 }
@@ -170,7 +193,10 @@ enum Entry {
 
 struct Held {
     entry: Mutex<Entry>,
-    modified: Option<std::time::SystemTime>,
+    /// The file's modification time when it was read, once the job has it.
+    modified: Arc<OnceLock<Option<u128>>>,
+    /// Set by a check that found the file changed: the shape is made again.
+    stale: Arc<AtomicBool>,
 }
 
 struct Atlas {
@@ -207,8 +233,16 @@ impl ShapeCache {
         }
         self.held.retain(|key, _| keys.contains(key));
         if self.frames % RELOAD_CHECK_FRAMES == 0 {
-            self.held
-                .retain(|&key, held| source_of(key).is_some_and(|s| s.modified() == held.modified));
+            self.held.retain(|&key, held| {
+                let Some(source) = source_of(key) else {
+                    return false;
+                };
+                if held.stale.load(Ordering::Relaxed) {
+                    return false;
+                }
+                check(source, held);
+                true
+            });
         }
         let mut ready = Vec::with_capacity(keys.len());
         for &key in &keys {
@@ -314,16 +348,60 @@ impl ShapeCache {
 }
 
 fn start(source: ShapeSource) -> Held {
-    let modified = source.modified();
+    let modified = Arc::new(OnceLock::new());
+    let seen = modified.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     helio_tasks::submit(
         helio_tasks::JobSpec::new("Make a neural fog density shape").owner("neural_fog"),
         move |_| {
+            // Before the read, so a change during it is seen at the next check.
+            let _ = seen.set(source.modified());
             let _ = sender.send(source.load());
         },
     );
     Held {
         entry: Mutex::new(Entry::Loading(receiver)),
         modified,
+        stale: Arc::default(),
+    }
+}
+
+/// Marks `held` stale, on a worker, if its file changed since it was read.
+fn check(source: ShapeSource, held: &Held) {
+    if !matches!(source, ShapeSource::File { .. }) {
+        return;
+    }
+    let Some(&read) = held.modified.get() else {
+        return;
+    };
+    let stale = held.stale.clone();
+    helio_tasks::submit(
+        helio_tasks::JobSpec::new("Check a neural fog shape file").owner("neural_fog"),
+        move |_| {
+            if source.modified() != read {
+                stale.store(true, Ordering::Relaxed);
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vol_file_is_read_through_its_host() {
+        let files = ShapeFiles {
+            read: |path| Err(format!("host was asked for {}", path.display())),
+            modified: |_| Some(1),
+        };
+        let source = ShapeSource::File {
+            path: "shapes/cloud.vol".into(),
+            index: 0,
+            files,
+        };
+        let error = source.load().err().expect("the host's error");
+        assert_eq!(error, "host was asked for shapes/cloud.vol");
+        assert_eq!(source.modified(), Some(1));
     }
 }
