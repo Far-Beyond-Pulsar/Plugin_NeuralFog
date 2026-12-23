@@ -109,7 +109,6 @@ pub const NEURAL_FOG_OBSTACLE_ROWS: helio_core::BufferContract<
     helio_frame_api::collision::PlacedCollider,
 > = helio_core::BufferContract::new(NEURAL_FOG_OBSTACLES);
 
-#[cfg(test)]
 pub(crate) const MARCH_SHADER: &str = include_str!("../shaders/neural_fog_march.wgsl");
 #[cfg(test)]
 pub(crate) const MLP_SHADER: &str = include_str!("../shaders/neural_fog_mlp.wgsl");
