@@ -10,6 +10,8 @@ name = "neural_fog_editor"
 [dependencies]
 neural_fog_component = { workspace = true }
 ui_level_editor = { workspace = true }
+# The editor's text (`locales/`).
+rust-i18n = { workspace = true }
 
 [lints]
 workspace = true
