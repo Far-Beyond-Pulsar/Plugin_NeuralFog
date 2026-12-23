@@ -40,7 +40,7 @@ status = "unverified"
 
 [[schema]]
 type = "NeuralFogSourceRow"
-path = "neural_fog_component::NeuralFogSourceRow"
+path = "neural_fog_component::rows::NeuralFogSourceRow"
 buffers = ["neural_fog_sources"]
 clears_on_remove = true
 releases_var_len = false
