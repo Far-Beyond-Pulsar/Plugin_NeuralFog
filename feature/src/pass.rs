@@ -19,13 +19,14 @@ use helio_core::{
     Result as HelioResult,
 };
 use helio_frame_api::{gbuffer, history};
+use helio_mesh_api::{OccluderAlpha, RayOccluders};
 use pulsar_scenedb::gpu::{BufferHandle, BufferKey};
 
 use crate::shapes::ShapeCache;
 use crate::weights::MlpWeights;
 use crate::{
     NeuralFogSettings, NeuralFogVolumeRow, MAX_SHAPES, MAX_SIM_VOLUMES, NEURAL_FOGGED_HDR,
-    NEURAL_FOG_OBSTACLES, NEURAL_FOG_VOLUMES, SIMULATED_SHAPE_KEY, SHAPE_SIDE,
+    NEURAL_FOG_OBSTACLES, NEURAL_FOG_VOLUMES, SHAPE_SIDE, SIMULATED_SHAPE_KEY,
 };
 
 /// The first of the neural fog debug views' modes.
@@ -232,6 +233,9 @@ pub struct NeuralFogPass {
     temporal_layout: wgpu::BindGroupLayout,
     composite_pipeline: wgpu::RenderPipeline,
     composite_layout: wgpu::BindGroupLayout,
+    /// What the march's rays meet, where they cut its lights
+    /// ([`Self::traced`]); without, the shadow maps do.
+    occluders: Option<Box<RayOccluders>>,
     shadow_sampler: wgpu::Sampler,
     linear_sampler: wgpu::Sampler,
 
@@ -332,14 +336,43 @@ fn bind(binding: u32, resource: wgpu::BindingResource<'_>) -> wgpu::BindGroupEnt
     wgpu::BindGroupEntry { binding, resource }
 }
 
+/// The bind group of what the march's rays meet.
+const OCCLUDERS_GROUP: u32 = 1;
+
+/// `shadowed` from the shadow maps, and by rays.
+const MAPS_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use neural_fog_shadows",
+    "../shaders/neural_fog_shadow_maps.wgsl"
+);
+const RAYS_SNIPPET: helio_core::shader::ShaderSnippet = helio_core::wgsl_snippet!(
+    "//!use neural_fog_shadows",
+    "../shaders/neural_fog_shadow_rays.wgsl"
+);
+
+/// The march with its shadows traced ([`NeuralFogPass::traced_march_snippets`]):
+/// the one march shader, declaring what the rays meet, on a device whose
+/// material textures are bound as `binding`.
+pub(crate) fn traced_march_source(binding: helio_mats::MaterialBindingConfig) -> String {
+    format!(
+        "enable wgpu_ray_query;\n{}//!use light_rays\n{}\n{}",
+        helio_mats::vg_alpha::module_header(binding),
+        RayOccluders::bindings_wgsl(binding, OccluderAlpha::OwnTable, OCCLUDERS_GROUP),
+        crate::MARCH_SHADER,
+    )
+}
+
 impl NeuralFogPass {
     /// The snippets the simulation's shader reads.
     pub fn sim_snippets() -> [helio_core::shader::ShaderSnippet; 2] {
-        [crate::VOLUME_ROW_SNIPPET, helio_frame_api::collision::SNIPPET]
+        [
+            crate::VOLUME_ROW_SNIPPET,
+            helio_frame_api::collision::SNIPPET,
+        ]
     }
 
-    /// The snippets the march's shader reads.
-    pub fn march_snippets() -> [helio_core::shader::ShaderSnippet; 6] {
+    /// The snippets the march's shader reads, its lights cut by the shadow
+    /// maps.
+    pub fn march_snippets() -> [helio_core::shader::ShaderSnippet; 7] {
         [
             helio_light_api::LIGHT_LIST_SNIPPET,
             helio_light_api::SHADOW_ATLAS_SNIPPET,
@@ -347,14 +380,66 @@ impl NeuralFogPass {
             helio_light_api::SHADOW_VISIBILITY_SNIPPET,
             crate::MLP_SNIPPET,
             crate::VOLUME_ROW_SNIPPET,
+            MAPS_SNIPPET,
         ]
     }
 
+    /// The snippets of the march that traces its shadows
+    /// ([`traced_march_source`]).
+    pub(crate) fn traced_march_snippets() -> Vec<helio_core::shader::ShaderSnippet> {
+        let mut snippets = helio_mesh_api::RAY_OCCLUDER_SNIPPETS.to_vec();
+        snippets.extend([
+            helio_light_api::LIGHT_LIST_SNIPPET,
+            helio_frame_api::rays::stream::SNIPPET,
+            helio_light_api::LIGHT_RAY_SNIPPET,
+            crate::MLP_SNIPPET,
+            crate::VOLUME_ROW_SNIPPET,
+            RAYS_SNIPPET,
+        ]);
+        snippets
+    }
+
+    /// Its lights are cut by the shadow maps the frame publishes.
     pub fn new(
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
         settings: NeuralFogSettings,
         has_reprojection: bool,
+    ) -> Self {
+        Self::build(device, format, settings, has_reprojection, None)
+    }
+
+    /// Its lights are cut by rays against the frame's meshes, for a graph that
+    /// draws no shadow maps (`helio_light_api::shadows_traced`). The device has
+    /// ray queries.
+    pub fn traced(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        settings: NeuralFogSettings,
+        has_reprojection: bool,
+    ) -> Self {
+        let occluders = RayOccluders::new(
+            device,
+            queue,
+            wgpu::ShaderStages::COMPUTE,
+            OccluderAlpha::OwnTable,
+        );
+        Self::build(
+            device,
+            format,
+            settings,
+            has_reprojection,
+            Some(Box::new(occluders)),
+        )
+    }
+
+    fn build(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        settings: NeuralFogSettings,
+        has_reprojection: bool,
+        occluders: Option<Box<RayOccluders>>,
     ) -> Self {
         use wgpu::BufferBindingType::{Storage, Uniform};
         let compute = wgpu::ShaderStages::COMPUTE;
@@ -373,10 +458,10 @@ impl NeuralFogPass {
                 entries,
             })
         };
-        let pipeline_layout = |bgl: &wgpu::BindGroupLayout| {
+        let pipeline_layout = |bgls: &[Option<&wgpu::BindGroupLayout>]| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Neural Fog PL"),
-                bind_group_layouts: &[Some(bgl)],
+                bind_group_layouts: bgls,
                 immediate_size: 0,
             })
         };
@@ -397,19 +482,45 @@ impl NeuralFogPass {
             )
         };
 
-        let march_shader = helio_core::shader::module_with(
-            device,
-            "Neural Fog March",
-            helio_core::include_wgsl!("../shaders/neural_fog_march.wgsl"),
-            &Self::march_snippets(),
-        );
-        let march_layout = layout(
-            "Neural Fog March BGL",
-            &[
-                entry(0, compute, ro),
-                entry(1, compute, uniform),
-                entry(2, compute, uniform),
-                entry(3, compute, ro),
+        let march_label = "Neural Fog March";
+        let march_shader = match &occluders {
+            None => helio_core::shader::module_with(
+                device,
+                march_label,
+                helio_core::include_wgsl!("../shaders/neural_fog_march.wgsl"),
+                &Self::march_snippets(),
+            ),
+            Some(_) => helio_core::shader::module_with(
+                device,
+                march_label,
+                &traced_march_source(helio_mats::MaterialBindingConfig::for_device(device)),
+                &Self::traced_march_snippets(),
+            ),
+        };
+        let mut march_entries = vec![
+            entry(0, compute, ro),
+            entry(1, compute, uniform),
+            entry(2, compute, uniform),
+            entry(3, compute, ro),
+            entry(8, compute, texture_ty(depth, d2)),
+            entry(9, compute, ro),
+            entry(10, compute, rw),
+            entry(
+                11,
+                compute,
+                texture_ty(float(true), wgpu::TextureViewDimension::D3),
+            ),
+            entry(12, compute, filtering),
+            entry(13, compute, storage_texture_ty()),
+            entry(14, compute, storage_texture_ty()),
+            entry(
+                15,
+                compute,
+                texture_ty(float(true), wgpu::TextureViewDimension::D3),
+            ),
+        ];
+        if occluders.is_none() {
+            march_entries.extend([
                 entry(4, compute, ro),
                 entry(
                     5,
@@ -426,25 +537,12 @@ impl NeuralFogPass {
                     compute,
                     wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                 ),
-                entry(8, compute, texture_ty(depth, d2)),
-                entry(9, compute, ro),
-                entry(10, compute, rw),
-                entry(
-                    11,
-                    compute,
-                    texture_ty(float(true), wgpu::TextureViewDimension::D3),
-                ),
-                entry(12, compute, filtering),
-                entry(13, compute, storage_texture_ty()),
-                entry(14, compute, storage_texture_ty()),
-                entry(
-                    15,
-                    compute,
-                    texture_ty(float(true), wgpu::TextureViewDimension::D3),
-                ),
-            ],
-        );
-        let march_pl = pipeline_layout(&march_layout);
+            ]);
+        }
+        let march_layout = layout("Neural Fog March BGL", &march_entries);
+        let mut march_groups = vec![Some(&march_layout)];
+        march_groups.extend(occluders.as_ref().map(|rays| Some(rays.layout())));
+        let march_pl = pipeline_layout(&march_groups);
         let resolve_pipeline =
             pipeline(&march_shader, &march_pl, "Neural Fog Resolve", "cs_resolve");
         let march_pipeline = pipeline(&march_shader, &march_pl, "Neural Fog March", "cs_march");
@@ -469,16 +567,20 @@ impl NeuralFogPass {
                     texture_ty(float(true), wgpu::TextureViewDimension::D3),
                 ),
                 entry(4, compute, filtering),
-                entry(5, compute, wgpu::BindingType::StorageTexture {
-                    access: wgpu::StorageTextureAccess::WriteOnly,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    view_dimension: wgpu::TextureViewDimension::D3,
-                }),
+                entry(
+                    5,
+                    compute,
+                    wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                ),
             ],
         );
         let sim_pipeline = pipeline(
             &sim_shader,
-            &pipeline_layout(&sim_layout),
+            &pipeline_layout(&[Some(&sim_layout)]),
             "Neural Fog Sim",
             "cs_simulate",
         );
@@ -504,7 +606,7 @@ impl NeuralFogPass {
         );
         let temporal_pipeline = pipeline(
             &temporal_shader,
-            &pipeline_layout(&temporal_layout),
+            &pipeline_layout(&[Some(&temporal_layout)]),
             "Neural Fog Temporal",
             "cs_temporal",
         );
@@ -530,7 +632,7 @@ impl NeuralFogPass {
             device,
             wgpu::RenderPipelineDescriptor {
                 label: Some("Neural Fog Composite"),
-                layout: Some(&pipeline_layout(&composite_layout)),
+                layout: Some(&pipeline_layout(&[Some(&composite_layout)])),
                 vertex: wgpu::VertexState {
                     module: &composite_shader,
                     entry_point: Some("vs_fullscreen"),
@@ -642,6 +744,7 @@ impl NeuralFogPass {
             temporal_layout,
             composite_pipeline,
             composite_layout,
+            occluders,
             shadow_sampler,
             linear_sampler,
             globals: buffer(
@@ -775,8 +878,7 @@ impl NeuralFogPass {
             .keys
             .iter()
             .rposition(|&k| k == SIMULATED_SHAPE_KEY)
-            .map_or(1, |row| (row + 1).min(MAX_SIM_VOLUMES as usize))
-            as u32;
+            .map_or(1, |row| (row + 1).min(MAX_SIM_VOLUMES as usize)) as u32;
         if let Some(textures) = self.sim_textures.as_ref() {
             if textures.side == side && textures.bands >= bands {
                 return;
@@ -867,21 +969,26 @@ impl RenderPass for NeuralFogPass {
     }
 
     fn scene_buffers(&self) -> &'static [&'static str] {
-        &[
+        const SCENE_BUFFERS: &[&str] = &[
             helio_light_api::LIGHT_LIST,
             NEURAL_FOG_VOLUMES,
             NEURAL_FOG_OBSTACLES,
-        ]
+        ];
+        if self.occluders.is_none() {
+            return SCENE_BUFFERS;
+        }
+        helio_frame_api::static_names(&[SCENE_BUFFERS, &RayOccluders::SCENE_BUFFERS].concat())
     }
 
     fn reads(&self) -> &'static [&'static str] {
-        let mut reads = vec![
-            self.input,
-            gbuffer::DEPTH,
-            helio_light_api::SHADOW_ATLAS,
-            helio_light_api::STATIC_SHADOW_ATLAS,
-            helio_light_api::SHADOW_MATRICES,
-        ];
+        let mut reads = vec![self.input, gbuffer::DEPTH];
+        if self.occluders.is_none() {
+            reads.extend([
+                helio_light_api::SHADOW_ATLAS,
+                helio_light_api::STATIC_SHADOW_ATLAS,
+                helio_light_api::SHADOW_MATRICES,
+            ]);
+        }
         reads.extend(self.alias);
         helio_frame_api::static_names(&reads)
     }
@@ -907,12 +1014,15 @@ impl RenderPass for NeuralFogPass {
         _ctx: &PrepareContext,
         demands: &mut helio_core::FrameDemands,
     ) {
-        if !self.quiet {
+        if !self.quiet && self.occluders.is_none() {
             demands.demand(helio_light_api::SUN_SHADOW_MAPS);
         }
     }
 
     fn declare_resources(&self, builder: &mut ResourceBuilder) {
+        if self.occluders.is_some() {
+            RayOccluders::declare(builder);
+        }
         builder.read(self.input);
         if let Some(alias) = self.alias {
             builder.read(alias);
@@ -1023,10 +1133,7 @@ impl RenderPass for NeuralFogPass {
                 local_lights: u32::from(self.settings.local_lights),
                 atlas_side: SHAPE_SIDE,
                 atlas_slots: slots,
-                sim_side: self
-                    .sim_textures
-                    .as_ref()
-                    .map_or(0, |t| t.side),
+                sim_side: self.sim_textures.as_ref().map_or(0, |t| t.side),
                 sim_bands: self.sim_textures.as_ref().map_or(0, |t| t.bands),
                 _pad: [0; 4],
             }),
@@ -1152,30 +1259,35 @@ impl RenderPass for NeuralFogPass {
             None
         };
 
-        let march_group = group(
-            &self.march_layout,
-            &[
-                bind(0, ctx.camera.as_entire_binding()),
-                bind(1, self.globals.as_entire_binding()),
-                bind(2, self.weights.as_entire_binding()),
-                bind(3, lights.as_entire_binding()),
+        let mut march_entries = vec![
+            bind(0, ctx.camera.as_entire_binding()),
+            bind(1, self.globals.as_entire_binding()),
+            bind(2, self.weights.as_entire_binding()),
+            bind(3, lights.as_entire_binding()),
+            bind(8, view(ctx.depth)),
+            bind(9, rows.as_entire_binding()),
+            bind(10, self.resolved.as_entire_binding()),
+            bind(11, view(atlas)),
+            bind(12, wgpu::BindingResource::Sampler(&self.linear_sampler)),
+            bind(13, view(&targets.scatter)),
+            bind(14, view(&targets.info)),
+            bind(
+                15,
+                sim_density
+                    .as_ref()
+                    .map_or(view(&self.fallback_density), view),
+            ),
+        ];
+        if self.occluders.is_none() {
+            march_entries.extend([
                 bind(4, matrices.as_entire_binding()),
                 bind(5, view(shadow_atlas)),
                 bind(6, view(static_atlas)),
                 bind(7, wgpu::BindingResource::Sampler(&self.shadow_sampler)),
-                bind(8, view(ctx.depth)),
-                bind(9, rows.as_entire_binding()),
-                bind(10, self.resolved.as_entire_binding()),
-                bind(11, view(atlas)),
-                bind(12, wgpu::BindingResource::Sampler(&self.linear_sampler)),
-                bind(13, view(&targets.scatter)),
-                bind(14, view(&targets.info)),
-                bind(
-                    15,
-                    sim_density.as_ref().map_or(view(&self.fallback_density), view),
-                ),
-            ],
-        );
+            ]);
+        }
+        let march_group = group(&self.march_layout, &march_entries);
+        let occluders = self.occluders.as_ref().map(|rays| rays.bind_group(ctx));
         let temporal_group = group(
             &self.temporal_layout,
             &[
@@ -1202,9 +1314,11 @@ impl RenderPass for NeuralFogPass {
         );
 
         let mut cmds = ctx.graphics_cmds();
+        let mut march_groups = vec![&march_group];
+        march_groups.extend(&occluders);
         let mut compute = |label: &str,
                            pipeline: &wgpu::ComputePipeline,
-                           group: &wgpu::BindGroup,
+                           groups: &[&wgpu::BindGroup],
                            x: u32,
                            y: u32| {
             let mut pass = cmds.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1212,13 +1326,15 @@ impl RenderPass for NeuralFogPass {
                 timestamp_writes: None,
             });
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
+            for (index, group) in (0..).zip(groups) {
+                pass.set_bind_group(index, *group, &[]);
+            }
             pass.dispatch_workgroups(x, y, 1);
         };
         compute(
             "Neural Fog Resolve",
             &self.resolve_pipeline,
-            &march_group,
+            &march_groups,
             1,
             1,
         );
@@ -1226,14 +1342,14 @@ impl RenderPass for NeuralFogPass {
         compute(
             "Neural Fog March",
             &self.march_pipeline,
-            &march_group,
+            &march_groups,
             gx,
             gy,
         );
         compute(
             "Neural Fog Temporal",
             &self.temporal_pipeline,
-            &temporal_group,
+            &[&temporal_group],
             gx,
             gy,
         );
